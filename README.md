@@ -13,9 +13,9 @@ Takes in position readings from 50 simulated drones, 10 per second each, shows t
 | Steady load, 50 drones | about 495 readings/sec saved, confirmed in 28 ms (median), 51 ms (95th percentile) |
 | Server killed mid-batch | 6,450 readings confirmed, 1,730 not yet in Postgres, **0 missing after restart** |
 | Postgres stopped for 12 s under load | 30,682 readings confirmed, **0 missing** |
-| One commit per batch vs one per reading | 88,875 vs 3,595 readings/sec (**about 25x**) |
+| One commit per batch vs one per reading |  35,808 vs 2,910 readings/sec (**about 12x**)  |
 
-Measured on a 2-core Linux machine with PostgreSQL 16, using one database connection for the benchmark. Your numbers will differ. All drone data is simulated.
+The batching benchmark was run on a Windows laptop, using one database connection. The other results are from a 2-core Linux machine with PostgreSQL 16. Your numbers will differ. All drone data is simulated.
 
 ## How it works
 
