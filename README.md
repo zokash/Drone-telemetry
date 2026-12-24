@@ -90,7 +90,4 @@ python scripts/crash_test.py   # kill the server and count lost readings
 - History can be about 5 seconds behind the live map.
 - WebSockets check the token when they connect, not again when it expires.
 - There is no login rate limiting, and it serves plain HTTP. Both would need fixing before real use.
-
----
-
-Built with AI assistance.
+  
