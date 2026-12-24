@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Telemetry</title>
+<style>
+  :root { --ink:#17303b; --soft:#577079; --paper:#eef2ee; --line:#cbd6d1; --lost:#c2331f; --route:#0b7285; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; background:var(--paper);
+         color:var(--ink); font:15px/1.45 system-ui, "Segoe UI", sans-serif; }
+  [hidden] { display:none !important; }
+  header { display:flex; flex-wrap:wrap; gap:6px 24px; align-items:baseline; padding:12px 18px;
+           border-bottom:1px solid var(--line); }
+  h1 { font-size:17px; margin:0; }
+  #counts { font-variant-numeric:tabular-nums; }
+  #status { margin-left:auto; color:var(--soft); }
+  .bad { color:var(--lost); font-weight:600; }
+  main { flex:1; display:flex; min-height:0; }
+  #map { flex:1; min-width:0; position:relative; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  aside { width:270px; border-left:1px solid var(--line); overflow:auto; background:#f8faf7; }
+  aside p { margin:0; padding:10px 14px; color:var(--soft); }
+  #list button { display:flex; justify-content:space-between; width:100%; padding:7px 14px; border:0;
+    border-bottom:1px solid var(--line); background:none; font:inherit; color:inherit; cursor:pointer;
+    font-variant-numeric:tabular-nums; }
+  #list button:hover { background:#e6ece7; }
+  #list button[aria-pressed=true] { background:#d3e4e4; }
+  #list .lost { color:var(--lost); font-weight:600; }
+  form { margin:auto; width:min(320px, 90vw); display:grid; gap:12px; }
+  label { display:grid; gap:4px; }
+  input, form button { font:inherit; padding:9px 10px; border:1px solid #8fa39f; border-radius:4px; }
+  form button { background:var(--ink); color:#fff; border-color:var(--ink); cursor:pointer; }
+  :focus-visible { outline:2px solid var(--route); outline-offset:1px; }
+  @media (max-width:700px) { main { flex-direction:column; }
+    aside { width:auto; height:38%; border-left:0; border-top:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<form id="login">
+  <h1>Drone Telemetry</h1>
+  <label>Username <input name="username" autocomplete="username" required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button>Log in</button>
+  <div id="login-error" class="bad" role="alert"></div>
+</form>
+
+<header hidden>
+  <h1>Drone Telemetry</h1>
+  <span id="counts"></span>
+  <span id="status" role="status"></span>
+</header>
+<main hidden>
+  <div id="map"><canvas></canvas></div>
+  <aside><p id="hint">Select a drone to see its last 2 minutes from the database.</p><div id="list"></div></aside>
+</main>
+
+<script>
+const $ = (selector) => document.querySelector(selector);
+const canvas = $("canvas"), pen = canvas.getContext("2d");
+let token = null;       // kept in memory only, so refreshing the page logs you out
+let drones = [];        // latest snapshot from the live path
+let selected = null;    // id of the chosen drone
+let route = [];         // its past positions, from the history path
+let view = null;        // the area of the world on screen
+
+$("#login").onsubmit = async (event) => {
+  event.preventDefault();
+  $("#login-error").textContent = "";
+  try {
+    const reply = await fetch("/auth/login", { method: "POST", body: new FormData(event.target) });
+    if (!reply.ok) throw new Error((await reply.json()).detail || "Login failed");
+    token = (await reply.json()).access_token;
+  } catch (error) {
+    $("#login-error").textContent = error.message;
+    return;
+  }
+  $("#login").hidden = true;
+  $("header").hidden = $("main").hidden = false;
+  connect();
+};
+
+function connect() {
+  const socket = new WebSocket(location.origin.replace("http", "ws") + "/ws/live");
+  socket.onopen = () => socket.send(JSON.stringify({ token }));
+  socket.onmessage = (event) => {
+    drones = JSON.parse(event.data).sort((a, b) => a.name.localeCompare(b.name));
+    setStatus("Live", false);
+    showCounts(); showList(); draw();
+  };
+  socket.onclose = (event) => {
+    if (event.code === 1008) return location.reload();  // token expired
+    setStatus("Connection lost, retrying", true);
+    setTimeout(connect, 1000);
+  };
+}
+
+function setStatus(text, bad) { $("#status").textContent = text; $("#status").className = bad ? "bad" : ""; }
+
+function showCounts() {
+  const lost = drones.filter((d) => d.lost).length;
+  $("#counts").textContent = `${drones.length - lost} in contact, ${lost} lost`;
+  $("#counts").className = lost ? "bad" : "";
+}
+
+function showList() {
+  const list = $("#list");
+  for (const drone of drones) {
+    let row = list.querySelector(`[data-id="${drone.id}"]`);
+    if (!row) {
+      row = document.createElement("button");
+      row.dataset.id = drone.id;
+      row.append(document.createElement("span"), document.createElement("span"));
+      row.onclick = () => choose(drone.id);
+      list.append(row);
+    }
+    // textContent, never innerHTML: a drone's name must not be able to run code.
+    row.children[0].textContent = drone.name;
+    row.children[1].textContent = drone.lost
+      ? `lost ${Math.floor(drone.silent_seconds)} s`
+      : `${drone.altitude_m.toFixed(0)} m, ${drone.battery_pct.toFixed(0)}%`;
+    row.children[1].className = drone.lost ? "lost" : "";
+    row.setAttribute("aria-pressed", drone.id === selected);
+  }
+}
+
+async function choose(id) {
+  selected = selected === id ? null : id;
+  route = [];
+  showList(); draw();
+  if (selected === null) return;
+  const end = new Date(), start = new Date(end - 120000);
+  const query = new URLSearchParams({ start: start.toISOString(), end: end.toISOString(), limit: 2000 });
+  try {
+    const reply = await fetch(`/drones/${id}/history?${query}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (reply.status === 401) return location.reload();
+    if (!reply.ok) throw new Error((await reply.json()).detail);
+    const points = await reply.json();
+    if (selected === id) { route = points; $("#hint").textContent = `${points.length} stored readings in the last 2 minutes.`; draw(); }
+  } catch (error) { $("#hint").textContent = `Could not load the route: ${error.message}`; }
+}
+
+function draw() {
+  const width = canvas.clientWidth, height = canvas.clientHeight, ratio = devicePixelRatio || 1;
+  canvas.width = width * ratio; canvas.height = height * ratio;
+  pen.setTransform(ratio, 0, 0, ratio, 0, 0);
+  if (!drones.length) {
+    pen.fillStyle = "#577079"; pen.font = "15px system-ui, sans-serif";
+    pen.fillText("No drones yet. Start the simulator to see them here.", 24, 40);
+    return;
+  }
+  // Only ever widen the view, so the map doesn't jitter as drones move.
+  for (const d of drones) {
+    view ??= { south: d.lat - .02, north: d.lat + .02, west: d.lon - .02, east: d.lon + .02 };
+    view.south = Math.min(view.south, d.lat - .01); view.north = Math.max(view.north, d.lat + .01);
+    view.west = Math.min(view.west, d.lon - .01); view.east = Math.max(view.east, d.lon + .01);
+  }
+  const middleLat = (view.south + view.north) / 2, middleLon = (view.west + view.east) / 2;
+  const squeeze = Math.max(.1, Math.cos(middleLat * Math.PI / 180));  // a degree of longitude is shorter
+  const scale = Math.min((width - 70) / ((view.east - view.west) * squeeze), (height - 50) / (view.north - view.south));
+  const x = (lon) => width / 2 + (lon - middleLon) * squeeze * scale;
+  const y = (lat) => height / 2 - (lat - middleLat) * scale;
+
+  // Grid with coordinates
+  const step = [.01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30].find((s) => s * scale > 80) || 60;
+  pen.strokeStyle = "#d5deda"; pen.fillStyle = "#577079"; pen.lineWidth = 1; pen.font = "12px system-ui, sans-serif";
+  for (let n = Math.ceil((middleLon - width / 2 / scale / squeeze) / step); x(n * step) < width; n++) {
+    pen.beginPath(); pen.moveTo(x(n * step), 0); pen.lineTo(x(n * step), height); pen.stroke();
+    if (x(n * step) > 60) pen.fillText((n * step).toFixed(2) + "° E", x(n * step) + 4, height - 8);
+  }
+  for (let n = Math.ceil((middleLat - height / 2 / scale) / step); y(n * step) > 0; n++) {
+    pen.beginPath(); pen.moveTo(0, y(n * step)); pen.lineTo(width, y(n * step)); pen.stroke();
+    if (y(n * step) < height - 30) pen.fillText((n * step).toFixed(2) + "° N", 6, y(n * step) - 4);
+  }
+
+  if (route.length) {
+    pen.strokeStyle = "#0b7285"; pen.lineWidth = 2; pen.beginPath();
+    route.forEach((p, i) => {
+      // Lift the pen over gaps, so silence isn't drawn as a straight flight.
+      const gap = !i || new Date(p.recorded_at) - new Date(route[i - 1].recorded_at) > 2000;
+      gap ? pen.moveTo(x(p.lon), y(p.lat)) : pen.lineTo(x(p.lon), y(p.lat));
+    });
+    pen.stroke();
+  }
+  for (const d of drones) {
+    pen.beginPath(); pen.arc(x(d.lon), y(d.lat), d.lost ? 7 : 4.5, 0, 7);
+    if (d.lost) { pen.strokeStyle = "#c2331f"; pen.lineWidth = 2.5; pen.stroke(); }
+    else { pen.fillStyle = d.id === selected ? "#0b7285" : "#17303b"; pen.fill(); }
+    if (d.lost || d.id === selected) {
+      pen.fillStyle = d.lost ? "#c2331f" : "#0b7285"; pen.font = "600 13px system-ui, sans-serif";
+      pen.textAlign = "center"; pen.fillText(d.name, x(d.lon), y(d.lat) - 13); pen.textAlign = "start";
+    }
+  }
+}
+addEventListener("resize", draw);
+</script>
+</body>
+</html>
